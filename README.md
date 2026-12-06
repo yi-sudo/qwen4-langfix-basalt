@@ -1,6 +1,6 @@
 # Language correction for Basalt (Qwen4-35B-A3B)
 
-[English](README.md) · [繁體中文](README.zh-TW.md)
+[English](README.md) · [日本語](README.ja.md) · [繁體中文](README.zh-TW.md) · [한국어](README.ko.md) · [Deutsch](README.de.md)
 
 The correction from the [main page](https://github.com/yi-sudo/qwen4-langfix) is ported from SGLang to the Qwen4 engine (`qwen4exp`) of [Basalt](https://github.com/jesdga95/basalt) v0.7.0. The method is the same, and so is the fitted file, now `langfix_v4.pt` (30 languages and a confidence gate). It is only converted to a format Basalt reads; nothing is refit. How the correction is built, why the model mixes languages and how to refit it for another model are on the main page.
 

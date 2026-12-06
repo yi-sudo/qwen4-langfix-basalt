@@ -1,6 +1,6 @@
 # Basalt 版語言修正（Qwen4-35B-A3B）
 
-[English](README.md) · [繁體中文](README.zh-TW.md)
+[English](README.md) · [日本語](README.ja.md) · [繁體中文](README.zh-TW.md) · [한국어](README.ko.md) · [Deutsch](README.de.md)
 
 這份修正原本只能用在 SGLang，現在移植到 [Basalt](https://github.com/jesdga95/basalt) v0.7.0 的 Qwen4 引擎（`qwen4exp`）上。修正方式和[主頁](https://github.com/yi-sudo/qwen4-langfix/blob/main/README.zh-TW.md)說明的完全一樣，用的也是同一份修正檔，現在是 `langfix_v4.pt`（30 種語言，加上把握程度門檻），只轉成 Basalt 讀得懂的格式，沒有重新訓練。修正怎麼建立、模型為什麼會夾雜、怎麼幫其他模型重做，都寫在主頁。
 
