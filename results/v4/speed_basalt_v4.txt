@@ -1,0 +1,12 @@
+[basalt_v4_n1_r1] 程式: 單一 634.5 tok/s | 1 並行合計 639.9 tok/s
+[basalt_v4_n1_r1] 聊天: 單一 391.1 tok/s | 1 並行合計 374.0 tok/s
+[basalt_v4_n10_r1] 程式: 單一 610.4 tok/s | 10 並行合計 1961.2 tok/s
+[basalt_v4_n10_r1] 聊天: 單一 394.4 tok/s | 10 並行合計 1260.2 tok/s
+[basalt_v4_n1_r2] 程式: 單一 624.0 tok/s | 1 並行合計 609.7 tok/s
+[basalt_v4_n1_r2] 聊天: 單一 430.0 tok/s | 1 並行合計 415.5 tok/s
+[basalt_v4_n10_r2] 程式: 單一 623.2 tok/s | 10 並行合計 2100.8 tok/s
+[basalt_v4_n10_r2] 聊天: 單一 398.8 tok/s | 10 並行合計 1307.3 tok/s
+[basalt_v4_n1_r3] 程式: 單一 604.5 tok/s | 1 並行合計 666.3 tok/s
+[basalt_v4_n1_r3] 聊天: 單一 399.2 tok/s | 1 並行合計 324.6 tok/s
+[basalt_v4_n10_r3] 程式: 單一 612.6 tok/s | 10 並行合計 2118.4 tok/s
+[basalt_v4_n10_r3] 聊天: 單一 412.1 tok/s | 10 並行合計 1325.0 tok/s
