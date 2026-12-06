@@ -1,0 +1,394 @@
+diff --git a/include/basalt/models/qwen4exp/decode/verify.hpp b/include/basalt/models/qwen4exp/decode/verify.hpp
+index 4039fade..1ee6f828 100644
+--- a/include/basalt/models/qwen4exp/decode/verify.hpp
++++ b/include/basalt/models/qwen4exp/decode/verify.hpp
+@@ -776,6 +776,8 @@ private:
+     float* hit_xs_ = nullptr;
+     void* hit_scratch_ = nullptr;
+     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
++    bool lf_on_ = false;       ///< BASALT_LANGFIX: the head logits get the language correction (langfix.hpp)
++    float* lf_p_ = nullptr;    ///< its per-row probe scratch, in the arena (null when off)
+     // head split: CUDA0 computes rows [0, hs_rows_), the peer the rest; hs_rows_ 0 means no split
+     int hs_rows_ = 0, hs_dev_ = -1;
+     void* hs_w_ = nullptr;           // peer: head rows [hs_rows_, n_vocab_)
+diff --git a/include/basalt/models/qwen4exp/kernels/langfix.hpp b/include/basalt/models/qwen4exp/kernels/langfix.hpp
+new file mode 100644
+index 00000000..54123ca7
+--- /dev/null
++++ b/include/basalt/models/qwen4exp/kernels/langfix.hpp
+@@ -0,0 +1,34 @@
++// include/basalt/models/qwen4exp/kernels/langfix.hpp - a language-conditioned correction of the head's logits
++// (opt-in, for Qwen4's language mixing). For every scored row with head input h (the output head's input: the final
++// hyper-connection read's `mixed`, after its norm, n_embd wide):
++//
++//   p = softmax(D . h + b)            D [K][n_embd], b [K]: a linear probe over K languages
++//   logits[v] += beta * (A[v] . p)    A [n_vocab][K]: per token and language, a log-score shift
++//
++// added to the raw head logits before any sampling step (penalties, logit_bias, temperature, top-k/top-p, grammar).
++// Off unless the environment variable BASALT_LANGFIX names a file written by tools' convert_langfix.py; with it unset
++// nothing is loaded, no kernel is recorded and the engine is bitwise unchanged.
++// BASALT_LANGFIX_STATS=FILE (debug): count each row's argmax language on the device and rewrite FILE about twice a
++// second with the counts ("rows N" then "lang count" lines).
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++namespace basalt::kernels {
++
++/// BASALT_LANGFIX is set (non-empty). Read once.
++bool langfix_requested();
++
++/// Load the file (once per process) and put its tables on the CURRENT device (once per device). Checks the file's
++/// n_embd against the head's input width and its vocabulary against n_vocab. Call outside a stream capture.
++bool langfix_prepare(int64_t n_embd, int64_t n_vocab, std::string& err);
++
++/// The scratch `langfix_apply` needs for `max_rows` rows, in floats.
++int64_t langfix_scratch_floats(int max_rows);
++
++/// Correct T rows in place: row t's head input is h + t * n_embd and its logits logits + t * n_vocab. `scratch` holds
++/// langfix_scratch_floats(T) floats on the current device. Two kernel launches on `stream` (capturable).
++void langfix_apply(const float* h, float* logits, int T, int64_t n_embd, int64_t n_vocab, float* scratch, void* stream);
++
++}  // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/decode/verify/lifecycle.cpp b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+index 2f2f72a1..7016049d 100644
+--- a/src/models/qwen4exp/decode/verify/lifecycle.cpp
++++ b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+@@ -15,6 +15,7 @@
+ #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+ #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+ #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
++#include "basalt/models/qwen4exp/kernels/langfix.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+@@ -170,6 +171,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+     const WeightRef* wo = wt.find("output.weight");
+     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
+     n_vocab_ = wo->ne1;
++    // the opt-in language correction (BASALT_LANGFIX) on the stage that runs the head: its tables on this card now,
++    // outside any capture; its scratch is carved last in the arena below (unset: nothing carved, nothing recorded)
++    lf_on_ = le_ >= g.n_layers && basalt::kernels::langfix_requested();
++    if (lf_on_ && !basalt::kernels::langfix_prepare(g.n_embd, n_vocab_, err)) return false;
+ 
+     const basalt::kernels::QsaShapes s = shapes_of(g);
+     cap_ = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+@@ -283,6 +288,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         ple_win_ = b.take<float>(2 * T * HC * N);
+         ple_key_ = b.take<float>(T * HC * N); ple_val_ = b.take<float>(T * N);
+         ple_q8_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
++        lf_p_ = lf_on_ ? b.take<float>((uint64_t) basalt::kernels::langfix_scratch_floats((int) T)) : nullptr;
+     };
+     Bump count;
+     carve(count);
+diff --git a/src/models/qwen4exp/decode/verify/record_head.cpp b/src/models/qwen4exp/decode/verify/record_head.cpp
+index fb2f7954..35fa2f90 100644
+--- a/src/models/qwen4exp/decode/verify/record_head.cpp
++++ b/src/models/qwen4exp/decode/verify/record_head.cpp
+@@ -6,6 +6,7 @@
+ #include "basalt/core/on_device.hpp"
+ #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+ #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
++#include "basalt/models/qwen4exp/kernels/langfix.hpp"
+ #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
+@@ -144,6 +145,10 @@ bool Verifier::WindowRecorder::head() {
+                 return false;
+             }
+         }
++        // BASALT_LANGFIX: every row (a decode step, each position of a draft window, each row of a batch window, the
++        // prompt's last token) gets the language correction from its head input, before any sampling reads it
++        if (v_.lf_p_ != nullptr)
++            langfix_apply(v_.head_mixed_, v_.head_logits_, T, (int64_t) N, v_.n_vocab_, v_.lf_p_, cs);
+         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
+         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
+         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
+diff --git a/src/models/qwen4exp/decode/verify/sampling.cpp b/src/models/qwen4exp/decode/verify/sampling.cpp
+index 9d3dd57f..a277eeff 100644
+--- a/src/models/qwen4exp/decode/verify/sampling.cpp
++++ b/src/models/qwen4exp/decode/verify/sampling.cpp
+@@ -10,6 +10,7 @@
+ #include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
+ #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
++#include "basalt/models/qwen4exp/kernels/langfix.hpp"
+ #include "basalt/kernels/logprobs.hpp"
+ #include "basalt/kernels/sampler.hpp"
+ #include <exception>
+@@ -67,6 +68,8 @@ bool Verifier::head_exact_again() const {
+     if (!head_screened_) return true;
+     const OnDevice on_device(device_);
+     basalt::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, (int) g_->n_embd, (int) n_vocab_, last_t_, cs_);
++    if (lf_p_ != nullptr)   // rewritten rows: the language correction again
++        basalt::kernels::langfix_apply(head_mixed_, head_logits_, last_t_, g_->n_embd, n_vocab_, lf_p_, cs_);
+     head_screened_ = false;
+     return cudaPeekAtLastError() == cudaSuccess;
+ }
+@@ -88,6 +91,8 @@ bool Verifier::exact_head_rows(int T, std::string& err) {
+             q6k_head_mmvq(head_->weights(), xq_, head_logits_, N, (int) n_vocab_, T, cs_);
+         else
+             native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, N, (int) n_vocab_, T, cs_);
++        if (lf_p_ != nullptr)   // rewritten rows: the language correction again
++            basalt::kernels::langfix_apply(head_mixed_, head_logits_, T, N, n_vocab_, lf_p_, cs_);
+     } catch (const std::exception& e) {
+         err = std::string("verify head: ") + e.what();
+         return false;
+diff --git a/src/models/qwen4exp/kernels/langfix.cu b/src/models/qwen4exp/kernels/langfix.cu
+new file mode 100644
+index 00000000..2c2f37e6
+--- /dev/null
++++ b/src/models/qwen4exp/kernels/langfix.cu
+@@ -0,0 +1,239 @@
++// src/models/qwen4exp/kernels/langfix.cu - see include/basalt/models/qwen4exp/kernels/langfix.hpp.
++#include "basalt/models/qwen4exp/kernels/langfix.hpp"
++#include "basalt/core/device_copy.hpp"
++#include "basalt/log.hpp"
++
++#include <cuda_runtime.h>
++
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace basalt::kernels {
++namespace {
++
++constexpr int kMaxLang = 32;        // K, the probe's languages (24 in the published fit)
++constexpr int kProbeThreads = 256;  // 8 warps, each a language at a time
++constexpr int kApplyThreads = 256;  // one token row of A per thread
++constexpr int kRowsPerBlock = 8;    // the scored rows one apply block corrects
++
++struct HostTables {
++    bool tried = false, ok = false;
++    std::string err;
++    int K = 0, N = 0, V = 0;
++    float beta = 0.0f;
++    std::vector<std::string> names;
++    std::vector<float> D, b, A;
++};
++HostTables g_host;
++std::mutex g_mu;
++
++constexpr int kDevices = 64;
++struct DevTables {
++    float *D = nullptr, *b = nullptr, *A = nullptr;
++    unsigned long long* stats = nullptr;   // [K + 1]: argmax counts, then rows; only with BASALT_LANGFIX_STATS
++};
++DevTables g_dev[kDevices];
++std::atomic<bool> g_stats_thread{false};
++
++int cur_device() {
++    int d = 0;
++    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kDevices) d = 0;
++    return d;
++}
++
++const char* env_path() {
++    const char* p = std::getenv("BASALT_LANGFIX");
++    return (p != nullptr && *p != 0) ? p : nullptr;
++}
++const char* stats_path() {
++    const char* p = std::getenv("BASALT_LANGFIX_STATS");
++    return (p != nullptr && *p != 0) ? p : nullptr;
++}
++
++bool load_host(std::string& err) {
++    HostTables& h = g_host;
++    if (h.tried) { err = h.err; return h.ok; }
++    h.tried = true;
++    const char* path = env_path();
++    std::FILE* f = path ? std::fopen(path, "rb") : nullptr;
++    auto fail = [&](const std::string& why) {
++        h.err = std::string("langfix: ") + (path ? path : "(unset)") + ": " + why;
++        err = h.err;
++        if (f) std::fclose(f);
++        return false;
++    };
++    if (f == nullptr) return fail("cannot open");
++    char magic[4];
++    uint32_t ver = 0, K = 0, N = 0, V = 0, names_bytes = 0, reserved = 0;
++    float beta = 0.0f;
++    if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "LFX1", 4) != 0) return fail("not a LFX1 file");
++    if (std::fread(&ver, 4, 1, f) != 1 || std::fread(&K, 4, 1, f) != 1 || std::fread(&N, 4, 1, f) != 1 ||
++        std::fread(&V, 4, 1, f) != 1 || std::fread(&beta, 4, 1, f) != 1 || std::fread(&names_bytes, 4, 1, f) != 1 ||
++        std::fread(&reserved, 4, 1, f) != 1)
++        return fail("short header");
++    if (ver != 1 || K == 0 || K > (uint32_t) kMaxLang || N == 0 || V == 0 || names_bytes != K * 16 || !std::isfinite(beta))
++        return fail("bad header (version " + std::to_string(ver) + ", K " + std::to_string(K) + ")");
++    std::vector<char> names(names_bytes);
++    h.D.resize((size_t) K * N);
++    h.b.resize(K);
++    h.A.resize((size_t) V * K);
++    if (std::fread(names.data(), 1, names_bytes, f) != names_bytes || std::fread(h.D.data(), 4, h.D.size(), f) != h.D.size() ||
++        std::fread(h.b.data(), 4, h.b.size(), f) != h.b.size() || std::fread(h.A.data(), 4, h.A.size(), f) != h.A.size())
++        return fail("truncated tables");
++    std::fclose(f);
++    f = nullptr;
++    for (uint32_t k = 0; k < K; ++k) h.names.emplace_back(names.data() + 16 * k, strnlen(names.data() + 16 * k, 16));
++    h.K = (int) K; h.N = (int) N; h.V = (int) V; h.beta = beta;
++    h.ok = true;
++    basalt::log::info("basalt langfix", "loaded %s: %d languages, n_embd %d, vocab %d, beta %.3f", path, h.K, h.N, h.V,
++                      (double) h.beta);
++    return true;
++}
++
++// the debug counts: copied from the device on a stream of their own and written out, about twice a second
++void stats_loop(int dev, const unsigned long long* d_stats, int K, std::string path) {
++    cudaSetDevice(dev);
++    cudaStream_t s = nullptr;
++    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) return;
++    std::vector<unsigned long long> c((size_t) K + 1);
++    const std::string tmp = path + ".tmp";
++    for (;;) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(500));
++        if (cudaMemcpyAsync(c.data(), d_stats, c.size() * 8, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
++            cudaStreamSynchronize(s) != cudaSuccess) { cudaGetLastError(); continue; }
++        std::FILE* f = std::fopen(tmp.c_str(), "w");
++        if (f == nullptr) continue;
++        std::fprintf(f, "rows %llu\n", c[(size_t) K]);
++        for (int k = 0; k < K; ++k) std::fprintf(f, "%s %llu\n", g_host.names[(size_t) k].c_str(), c[(size_t) k]);
++        std::fclose(f);
++        std::rename(tmp.c_str(), path.c_str());
++    }
++}
++
++// one block per row: z = D . h + b over K languages (a warp per language), then the softmax by one thread
++__global__ void langfix_probe(const float* __restrict__ h, const float* __restrict__ D, const float* __restrict__ b,
++                              float* __restrict__ p, int K, int N, unsigned long long* __restrict__ stats) {
++    __shared__ float z[kMaxLang];
++    const int t = blockIdx.x;
++    const float* x = h + (int64_t) t * N;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    for (int k = warp; k < K; k += kProbeThreads / 32) {
++        const float* d = D + (int64_t) k * N;
++        float s = 0.0f;
++        for (int i = lane; i < N; i += 32) s = fmaf(d[i], x[i], s);
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
++        if (lane == 0) z[k] = s + b[k];
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        float m = z[0];
++        int am = 0;
++        for (int k = 1; k < K; ++k)
++            if (z[k] > m) { m = z[k]; am = k; }
++        float sum = 0.0f;
++        for (int k = 0; k < K; ++k) { z[k] = expf(z[k] - m); sum += z[k]; }
++        const float inv = 1.0f / sum;
++        for (int k = 0; k < K; ++k) p[(int64_t) t * kMaxLang + k] = z[k] * inv;
++        if (stats != nullptr) {
++            atomicAdd(stats + am, 1ull);
++            atomicAdd(stats + K, 1ull);
++        }
++    }
++}
++
++// logits[t][v] += beta * (A[v] . p[t]) for v < Vc, kRowsPerBlock rows per block
++__global__ void langfix_add(const float* __restrict__ A, const float* __restrict__ p, float* __restrict__ logits, int T,
++                            int K, int Vc, int64_t ld, float beta) {
++    __shared__ float ps[kRowsPerBlock][kMaxLang];
++    const int t0 = blockIdx.y * kRowsPerBlock;
++    const int nt = min(kRowsPerBlock, T - t0);
++    for (int i = threadIdx.x; i < kRowsPerBlock * kMaxLang; i += blockDim.x) {
++        const int j = i / kMaxLang, k = i % kMaxLang;
++        ps[j][k] = (j < nt && k < K) ? p[(int64_t) (t0 + j) * kMaxLang + k] : 0.0f;
++    }
++    __syncthreads();
++    const int v = blockIdx.x * blockDim.x + threadIdx.x;
++    if (v >= Vc) return;
++    float a[kMaxLang];
++    const float* ar = A + (int64_t) v * K;
++#pragma unroll
++    for (int k = 0; k < kMaxLang; ++k) a[k] = k < K ? ar[k] : 0.0f;
++    for (int j = 0; j < nt; ++j) {
++        float c = 0.0f;
++#pragma unroll
++        for (int k = 0; k < kMaxLang; ++k) c = fmaf(a[k], ps[j][k], c);
++        logits[(int64_t) (t0 + j) * ld + v] += beta * c;
++    }
++}
++
++}  // namespace
++
++bool langfix_requested() {
++    static const bool on = env_path() != nullptr;
++    return on;
++}
++
++bool langfix_prepare(int64_t n_embd, int64_t n_vocab, std::string& err) {
++    std::lock_guard<std::mutex> lock(g_mu);
++    if (!load_host(err)) return false;
++    const HostTables& h = g_host;
++    if ((int64_t) h.N != n_embd) {
++        err = "langfix: the file's n_embd " + std::to_string(h.N) + " is not the head input's " + std::to_string(n_embd);
++        return false;
++    }
++    if ((int64_t) h.V != n_vocab)
++        basalt::log::warn("basalt langfix", "the file's vocabulary %d is not the head's %lld: the first %lld rows are corrected",
++                          h.V, (long long) n_vocab, (long long) (h.V < n_vocab ? h.V : n_vocab));
++    const int dev = cur_device();
++    DevTables& t = g_dev[dev];
++    if (t.D != nullptr) return true;
++    const char* sp = stats_path();
++    if (cudaMalloc(&t.D, h.D.size() * 4) != cudaSuccess || cudaMalloc(&t.b, h.b.size() * 4) != cudaSuccess ||
++        cudaMalloc(&t.A, h.A.size() * 4) != cudaSuccess ||
++        (sp != nullptr && cudaMalloc(&t.stats, ((size_t) h.K + 1) * 8) != cudaSuccess) ||
++        basalt::core::device_copy(t.D, h.D.data(), h.D.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
++        basalt::core::device_copy(t.b, h.b.data(), h.b.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
++        basalt::core::device_copy(t.A, h.A.data(), h.A.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
++        (t.stats != nullptr && cudaMemset(t.stats, 0, ((size_t) h.K + 1) * 8) != cudaSuccess) ||
++        cudaDeviceSynchronize() != cudaSuccess) {
++        cudaGetLastError();
++        for (void* q : {(void*) t.D, (void*) t.b, (void*) t.A, (void*) t.stats})
++            if (q != nullptr) cudaFree(q);
++        t = DevTables{};
++        err = "langfix: no VRAM for the tables";
++        return false;
++    }
++    basalt::log::info("basalt langfix", "tables on device %d (%.1f MiB)%s", dev,
++                      (double) (h.D.size() + h.b.size() + h.A.size()) * 4.0 / 1048576.0, sp ? ", counting argmax rows" : "");
++    if (t.stats != nullptr && !g_stats_thread.exchange(true))
++        std::thread(stats_loop, dev, t.stats, h.K, std::string(sp)).detach();
++    return true;
++}
++
++int64_t langfix_scratch_floats(int max_rows) { return (int64_t) (max_rows > 0 ? max_rows : 1) * kMaxLang; }
++
++void langfix_apply(const float* h, float* logits, int T, int64_t n_embd, int64_t n_vocab, float* scratch, void* stream) {
++    if (T <= 0) return;
++    const DevTables& t = g_dev[cur_device()];
++    const HostTables& host = g_host;
++    if (t.D == nullptr || host.N != n_embd) {
++        static std::atomic<bool> told{false};
++        if (!told.exchange(true)) basalt::log::error("basalt langfix", "apply on a device without the tables: skipped");
++        return;
++    }
++    const cudaStream_t s = (cudaStream_t) stream;
++    const int Vc = (int) (host.V < n_vocab ? host.V : n_vocab);
++    langfix_probe<<<T, kProbeThreads, 0, s>>>(h, t.D, t.b, scratch, host.K, host.N, t.stats);
++    const dim3 grid((unsigned) ((Vc + kApplyThreads - 1) / kApplyThreads), (unsigned) ((T + kRowsPerBlock - 1) / kRowsPerBlock));
++    langfix_add<<<grid, kApplyThreads, 0, s>>>(t.A, scratch, logits, T, host.K, Vc, n_vocab, host.beta);
++}
++
++}  // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/qwen4exp.cmake b/src/models/qwen4exp/qwen4exp.cmake
+index 9563e810..5bb8fba0 100644
+--- a/src/models/qwen4exp/qwen4exp.cmake
++++ b/src/models/qwen4exp/qwen4exp.cmake
+@@ -58,6 +58,7 @@ add_library(model_qwen4exp_kernels STATIC
+   src/models/qwen4exp/kernels/hc_fused.cu
+   src/models/qwen4exp/kernels/hc_fused_a3b.cu
+   src/models/qwen4exp/kernels/hc8_gr.cu
++  src/models/qwen4exp/kernels/langfix.cu
+ )
+ # the 2048-wide hyper-connection read as NInfer's FP8 mix chain (FP8 block-scaled mma: the a-variant)
+ add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix.cu)
